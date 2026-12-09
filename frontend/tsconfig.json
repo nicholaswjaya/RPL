@@ -1,14 +1,10 @@
 {
   "compilerOptions": {
     "target": "ES2017",
-    "lib": [
-      "dom",
-      "dom.iterable",
-      "esnext"
-    ],
+    "lib": ["dom", "dom.iterable", "esnext"],
     "allowJs": true,
     "skipLibCheck": true,
-    "strict": false,
+    "strict": true,
     "noEmit": true,
     "incremental": true,
     "module": "esnext",
@@ -17,6 +13,14 @@
     "resolveJsonModule": true,
     "isolatedModules": true,
     "jsx": "preserve",
+    "baseUrl": ".",
+    "paths": {
+      "@/models": ["./models/index.ts"],
+      "@/models/*": ["./models/*"],
+      "@/controllers/*": ["./controllers/*"],
+      "@/views/*": ["./views/*"],
+      "@backend/*": ["../backend/*"]
+    },
     "plugins": [
       {
         "name": "next"
@@ -30,7 +34,5 @@
     "**/*.tsx",
     "../backend/**/*.ts"
   ],
-  "exclude": [
-    "node_modules"
-  ]
+  "exclude": ["node_modules", ".next"]
 }

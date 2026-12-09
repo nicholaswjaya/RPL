@@ -24,13 +24,31 @@ export function hasDuplicatePersonName(
   );
 }
 
-export function initializeSinglePool(items: readonly { qty: number; isSharing: boolean }[]): Record<number, number> {
+export function initializeSinglePool(
+  items: readonly { qty: number; isSharing: boolean }[]
+): Record<number, number> {
   const pool: Record<number, number> = {};
   items.forEach((item, index) => {
     if (!item.isSharing) {
-      pool[index] = Math.max(0, item.qty);
+      pool[index] = Math.max(0, Number.isFinite(item.qty) ? item.qty : 0);
     }
   });
+  return pool;
+}
+
+export function computeRemainingSinglePool(
+  items: readonly { qty: number; isSharing: boolean }[],
+  people: readonly { assignedItems: readonly { itemIndex: number; qty: number }[] }[]
+): Record<number, number> {
+  const pool = initializeSinglePool(items);
+  for (const person of people) {
+    for (const assigned of person.assignedItems) {
+      if (assigned.itemIndex in pool) {
+        const usedQty = Number.isFinite(assigned.qty) ? Math.max(0, assigned.qty) : 0;
+        pool[assigned.itemIndex] = Math.max(0, pool[assigned.itemIndex] - usedQty);
+      }
+    }
+  }
   return pool;
 }
 
@@ -40,7 +58,8 @@ export function restoreItemsToPool(
 ): Record<number, number> {
   const updated = { ...currentPool };
   for (const item of assignedItems) {
-    updated[item.itemIndex] = (updated[item.itemIndex] || 0) + Math.max(0, item.qty);
+    const safeQty = Number.isFinite(item.qty) ? Math.max(0, item.qty) : 0;
+    updated[item.itemIndex] = (updated[item.itemIndex] || 0) + safeQty;
   }
   return updated;
 }
@@ -69,7 +88,8 @@ export function validateAllocationPool(
     }
   });
 
-  const isFullyAllocated = unassignedSingleCount === 0 && unassignedSharingIndices.length === 0;
+  const isFullyAllocated =
+    unassignedSingleCount === 0 && unassignedSharingIndices.length === 0;
 
   return {
     isFullyAllocated,
@@ -102,14 +122,20 @@ export function formatWhatsAppSummary(
       lines.push(`*${p.name}*`);
 
       p.assignedItems.forEach((item) => {
-        lines.push(`   - ${item.name} (${item.qty}x): Rp ${(item.price * item.qty).toLocaleString("id-ID")}`);
+        lines.push(
+          `   - ${item.name} (${item.qty}x): Rp ${(item.price * item.qty).toLocaleString("id-ID")}`
+        );
       });
 
       p.sharingItemsNames.forEach((s) => {
-        lines.push(`   - ${s.name} (Sharing 1/${s.eaters}): Rp ${Math.round(s.cost).toLocaleString("id-ID")}`);
+        lines.push(
+          `   - ${s.name} (Sharing 1/${s.eaters}): Rp ${Math.round(s.cost).toLocaleString("id-ID")}`
+        );
       });
 
-      lines.push(`   *Total ${p.name}*: Rp ${p.totalWithTax.toLocaleString("id-ID")}`);
+      lines.push(
+        `   *Total ${p.name}*: Rp ${p.totalWithTax.toLocaleString("id-ID")}`
+      );
       lines.push("");
     });
   }

@@ -18,11 +18,12 @@ export function allocateSharingCosts(
       .map((person, personIndex) => ({ person, personIndex }))
       .filter(({ person }) => person.sharingItems.includes(itemIndex))
       .map(({ personIndex }) => personIndex);
+
     if (eaterIndices.length === 0) return;
 
-    const totalCost = Math.round(
-      Math.max(0, item.price || 0) * Math.max(0, item.qty || 0)
-    );
+    const safePrice = Number.isFinite(item.price) ? Math.max(0, item.price) : 0;
+    const safeQty = Number.isFinite(item.qty) ? Math.max(0, item.qty) : 0;
+    const totalCost = Math.round(safePrice * safeQty);
     const baseCost = Math.floor(totalCost / eaterIndices.length);
     const remainingRupiah = totalCost - baseCost * eaterIndices.length;
 
@@ -40,11 +41,10 @@ export function calculateSharingCostPerPerson(
   qty: number,
   eatersCount: number
 ): number {
-  if (eatersCount <= 0 || isNaN(eatersCount)) return 0;
-  const safePrice = Math.max(0, price || 0);
-  const safeQty = Math.max(0, qty || 0);
-  const totalItemCost = safePrice * safeQty;
-  return totalItemCost / eatersCount;
+  if (!Number.isFinite(eatersCount) || eatersCount <= 0) return 0;
+  const safePrice = Number.isFinite(price) ? Math.max(0, price) : 0;
+  const safeQty = Number.isFinite(qty) ? Math.max(0, qty) : 0;
+  return (safePrice * safeQty) / eatersCount;
 }
 
 export function countEatersPerItem(

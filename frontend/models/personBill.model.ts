@@ -5,11 +5,13 @@ export interface AssignedItem {
   qty: number;
 }
 
-export interface PersonBillInput {
+export interface PersonAssignment {
   name: string;
   assignedItems: AssignedItem[];
   sharingItems: number[];
 }
+
+export type PersonBillInput = PersonAssignment;
 
 export interface CalculatedPersonBill {
   name: string;
@@ -19,23 +21,35 @@ export interface CalculatedPersonBill {
   totalWithTax: number;
 }
 
+export interface DetailedPersonBill extends CalculatedPersonBill {
+  person: PersonAssignment;
+  personIndex: number;
+}
+
 export function reconcilePersonBillTotals<T extends CalculatedPersonBill>(
   bills: readonly T[],
   multiplier: number,
   grandTotal: number
 ): T[] {
+  if (bills.length === 0) return [];
+
+  const safeMultiplier = Number.isFinite(multiplier) && multiplier >= 0 ? multiplier : 1;
   const roundedDownTotals = bills.map((bill) =>
-    Math.floor(bill.rawSubtotal * multiplier)
+    Math.floor(Math.max(0, bill.rawSubtotal) * safeMultiplier)
   );
-  const remainingRupiah =
+  const remainingRupiah = Math.max(
+    0,
     Math.round(grandTotal) -
-    roundedDownTotals.reduce((sum, total) => sum + total, 0);
+      roundedDownTotals.reduce((sum, total) => sum + total, 0)
+  );
+
   const remainderOrder = bills
     .map((bill, index) => ({
       index,
-      fraction: bill.rawSubtotal * multiplier - roundedDownTotals[index],
+      fraction: Math.max(0, bill.rawSubtotal) * safeMultiplier - roundedDownTotals[index],
     }))
     .sort((a, b) => b.fraction - a.fraction || a.index - b.index);
+
   const extraRupiahRecipients = new Set(
     remainderOrder.slice(0, remainingRupiah).map(({ index }) => index)
   );
@@ -47,10 +61,12 @@ export function reconcilePersonBillTotals<T extends CalculatedPersonBill>(
   }));
 }
 
-export function calculateSingleItemsSubtotal(assignedItems: readonly AssignedItem[]): number {
+export function calculateSingleItemsSubtotal(
+  assignedItems: readonly AssignedItem[]
+): number {
   return assignedItems.reduce((acc, item) => {
-    const price = Math.max(0, item.price || 0);
-    const qty = Math.max(0, item.qty || 0);
+    const price = Number.isFinite(item.price) ? Math.max(0, item.price) : 0;
+    const qty = Number.isFinite(item.qty) ? Math.max(0, item.qty) : 0;
     return acc + price * qty;
   }, 0);
 }
@@ -60,8 +76,11 @@ export function calculateIndividualBill(
   sharingSubtotal: number,
   multiplier: number
 ): { rawSubtotal: number; totalWithTax: number } {
-  const safeMultiplier = multiplier > 0 ? multiplier : 1;
-  const rawSubtotal = Math.max(0, singleSubtotal) + Math.max(0, sharingSubtotal);
+  const safeMultiplier =
+    Number.isFinite(multiplier) && multiplier >= 0 ? multiplier : 1;
+  const safeSingle = Number.isFinite(singleSubtotal) ? Math.max(0, singleSubtotal) : 0;
+  const safeSharing = Number.isFinite(sharingSubtotal) ? Math.max(0, sharingSubtotal) : 0;
+  const rawSubtotal = safeSingle + safeSharing;
   const totalWithTax = Math.round(rawSubtotal * safeMultiplier);
 
   return {
@@ -85,7 +104,9 @@ export function calculateAllPeopleBills(
       if (!item) continue;
       const eaters = eatersCounts[itemIndex] || 0;
       if (eaters > 0) {
-        sharingSubtotal += (item.price * item.qty) / eaters;
+        const price = Number.isFinite(item.price) ? Math.max(0, item.price) : 0;
+        const qty = Number.isFinite(item.qty) ? Math.max(0, item.qty) : 0;
+        sharingSubtotal += (price * qty) / eaters;
       }
     }
 
@@ -111,7 +132,6 @@ export function verifyBillSumBalance(
 ): { sumOfBills: number; difference: number; isBalanced: boolean } {
   const sumOfBills = calculatedBills.reduce((acc, b) => acc + b.totalWithTax, 0);
   const difference = sumOfBills - grandTotal;
-  // Due to Math.round per individual, difference should be within 1-2 Rp per person at most
   const maxAcceptableDiff = Math.max(1, calculatedBills.length);
   const isBalanced = Math.abs(difference) <= maxAcceptableDiff;
 
