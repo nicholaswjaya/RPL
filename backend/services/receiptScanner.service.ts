@@ -12,12 +12,23 @@ export { ReceiptScanError } from "../models/receipt.model";
 
 export const DEFAULT_GEMINI_MODELS = [
   "gemini-3.5-flash-lite",
-  "gemini-flash-lite-latest",
   "gemini-3.1-flash-lite",
-  "gemini-flash-latest",
+  "gemini-3.8-flash",
 ] as const;
 
+export const MAX_ATTEMPTS_PER_MODEL = 2;
+
 const GROQ_VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct";
+
+export const DEFAULT_RATE_LIMIT_MESSAGE =
+  "Kuota pemindaian AI sedang penuh karena tingginya permintaan. Silakan tunggu beberapa detik lalu coba pindai kembali, atau gunakan fitur Input Manual.";
+
+export class ReceiptRateLimitError extends ReceiptScanError {
+  constructor(message = DEFAULT_RATE_LIMIT_MESSAGE) {
+    super(message, "AI_PROVIDER_UNAVAILABLE", 429);
+    this.name = "ReceiptRateLimitError";
+  }
+}
 
 const RECEIPT_EXTRACTION_PROMPT = `Analisis gambar struk/nota pembayaran ini dan ekstrak daftar pesanan ke format JSON murni.
 
@@ -44,13 +55,29 @@ export interface ScanReceiptOptions {
   groqApiKey?: string;
   preferredModel?: string;
   candidateModels?: readonly string[];
-  maxRetries?: number;
+  maxAttemptsPerModel?: number;
   retryDelayMs?: number;
+  maxJitterMs?: number;
   attemptTimeoutMs?: number;
   requestId?: string;
 }
 
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+export function calculateBackoffWithJitter(
+  attemptNumber: number,
+  baseDelayMs = 800,
+  maxJitterMs = 400
+): number {
+  if (baseDelayMs <= 0) {
+    return 0;
+  }
+  const exponentialDelay =
+    baseDelayMs * Math.pow(2, Math.max(0, attemptNumber - 1));
+  const randomJitter =
+    maxJitterMs > 0 ? Math.floor(Math.random() * (maxJitterMs + 1)) : 0;
+  return exponentialDelay + randomJitter;
+}
 
 function extractErrorStatus(error: unknown): number | undefined {
   if (typeof error !== "object" || error === null) return undefined;
@@ -60,16 +87,40 @@ function extractErrorStatus(error: unknown): number | undefined {
 
   const message = typeof record.message === "string" ? record.message : "";
   const statusMatch = message.match(/\b(400|401|403|404|408|429|500|502|503|504)\b/);
-  return statusMatch ? Number(statusMatch[1]) : undefined;
+  if (statusMatch) {
+    return Number(statusMatch[1]);
+  }
+
+  if (/RESOURCE_EXHAUSTED|rate[\s_-]?limit|too many requests|quota/i.test(message)) {
+    return 429;
+  }
+
+  return undefined;
+}
+
+function normalizeApiKeyList(apiKeyOrKeys: string | readonly string[]): string[] {
+  const rawList =
+    typeof apiKeyOrKeys === "string" ? apiKeyOrKeys.split(",") : apiKeyOrKeys;
+  const normalized: string[] = [];
+
+  for (const item of rawList) {
+    const trimmed = item.trim();
+    if (trimmed && !normalized.includes(trimmed)) {
+      normalized.push(trimmed);
+    }
+  }
+
+  return normalized;
 }
 
 function buildModelQueue(
   preferredModel?: string,
   customCandidates?: readonly string[]
 ): string[] {
-  const base = customCandidates && customCandidates.length > 0
-    ? [...customCandidates]
-    : [...DEFAULT_GEMINI_MODELS];
+  const base =
+    customCandidates && customCandidates.length > 0
+      ? [...customCandidates]
+      : [...DEFAULT_GEMINI_MODELS];
 
   if (!preferredModel) return base;
   return [preferredModel, ...base.filter((m) => m !== preferredModel)];
@@ -113,111 +164,153 @@ async function scanWithGroqFallback(
 
 export async function processReceiptImage(
   file: File,
-  apiKey: string,
+  apiKeyOrKeys: string | readonly string[],
   options: ScanReceiptOptions = {}
 ): Promise<ScannedReceipt> {
   const {
     groqApiKey = "",
     preferredModel = "",
     candidateModels,
-    maxRetries = 5,
-    retryDelayMs = 1200,
+    maxAttemptsPerModel = MAX_ATTEMPTS_PER_MODEL,
+    retryDelayMs = 800,
+    maxJitterMs = retryDelayMs > 0 ? 400 : 0,
     attemptTimeoutMs = 12_000,
     requestId,
   } = options;
 
+  const apiKeys = normalizeApiKeyList(apiKeyOrKeys);
   const bytes = await file.arrayBuffer();
   const base64Image = Buffer.from(bytes).toString("base64");
   const mimeType = resolveImageMimeType(file) || "image/jpeg";
 
-  const ai = new GoogleGenAI({ apiKey });
   const modelQueue = buildModelQueue(preferredModel, candidateModels);
   const unavailableModels = new Set<string>();
-  let authFailed = false;
+  const safeMaxPerModel = Math.max(1, maxAttemptsPerModel);
 
-  for (let attempt = 1; attempt <= maxRetries; attempt++) {
-    const activeModels = modelQueue.filter((m) => !unavailableModels.has(m));
-    if (activeModels.length === 0) {
-      break;
-    }
+  let allKeysAuthFailed = apiKeys.length > 0;
+  let sawRateLimit = false;
 
-    const currentModel = activeModels[(attempt - 1) % activeModels.length];
-    const startedAt = Date.now();
-    let responseText: string;
+  for (let keyIndex = 0; keyIndex < apiKeys.length; keyIndex++) {
+    const currentKey = apiKeys[keyIndex];
+    const ai = new GoogleGenAI({ apiKey: currentKey });
+    let currentKeyAuthFailed = false;
 
-    try {
-      logger.info("ReceiptScannerService", "Sending receipt to Gemini Vision", {
-        requestId,
-        layer: "service",
-        attempt,
-        maxRetries,
-        model: currentModel,
-      });
-
-      const response = await ai.models.generateContent({
-        model: currentModel,
-        contents: [
-          {
-            role: "user",
-            parts: [
-              { text: RECEIPT_EXTRACTION_PROMPT },
-              {
-                inlineData: {
-                  mimeType,
-                  data: base64Image,
-                },
-              },
-            ],
-          },
-        ],
-        config: {
-          responseMimeType: "application/json",
-          temperature: 0.1,
-          abortSignal: AbortSignal.timeout(attemptTimeoutMs),
-        },
-      });
-
-      responseText = response.text || "";
-    } catch (error: unknown) {
-      const status = extractErrorStatus(error);
-      const durationMs = Date.now() - startedAt;
-
-      logger.warn("ReceiptScannerService", "Gemini attempt failed", {
-        requestId,
-        layer: "service",
-        attempt,
-        maxRetries,
-        model: currentModel,
-        status: status ?? "NETWORK_OR_TIMEOUT",
-        durationMs,
-      });
-
-      if (status === 401 || status === 403) {
-        authFailed = true;
-        break;
-      }
-
-      if (status === 404) {
-        unavailableModels.add(currentModel);
+    for (const currentModel of modelQueue) {
+      if (unavailableModels.has(currentModel)) {
         continue;
       }
 
-      if (attempt < maxRetries && retryDelayMs > 0) {
-        await delay(retryDelayMs);
-      }
-      continue;
-    }
+      for (
+        let modelAttempt = 1;
+        modelAttempt <= safeMaxPerModel;
+        modelAttempt++
+      ) {
+        const startedAt = Date.now();
+        let responseText: string;
 
-    const parsedReceipt = parseReceiptResponse(responseText);
-    logger.info("ReceiptScannerService", "Receipt scanned successfully", {
-      requestId,
-      layer: "service",
-      attempt,
-      model: currentModel,
-      itemsCount: parsedReceipt.items.length,
-      durationMs: Date.now() - startedAt,
-    });
-    return parsedReceipt;
+        try {
+          logger.info("ReceiptScannerService", "Sending receipt to Gemini Vision", {
+            requestId,
+            layer: "service",
+            keyIndex: keyIndex + 1,
+            totalKeys: apiKeys.length,
+            model: currentModel,
+            modelAttempt,
+            maxAttemptsPerModel: safeMaxPerModel,
+          });
+
+          const response = await ai.models.generateContent({
+            model: currentModel,
+            contents: [
+              {
+                role: "user",
+                parts: [
+                  { text: RECEIPT_EXTRACTION_PROMPT },
+                  {
+                    inlineData: {
+                      mimeType,
+                      data: base64Image,
+                    },
+                  },
+                ],
+              },
+            ],
+            config: {
+              responseMimeType: "application/json",
+              temperature: 0.1,
+              abortSignal: AbortSignal.timeout(attemptTimeoutMs),
+            },
+          });
+
+          responseText = response.text || "";
+        } catch (error: unknown) {
+          const status = extractErrorStatus(error);
+          const durationMs = Date.now() - startedAt;
+
+          logger.warn("ReceiptScannerService", "Gemini attempt failed", {
+            requestId,
+            layer: "service",
+            keyIndex: keyIndex + 1,
+            totalKeys: apiKeys.length,
+            model: currentModel,
+            modelAttempt,
+            maxAttemptsPerModel: safeMaxPerModel,
+            status: status ?? "NETWORK_OR_TIMEOUT",
+            durationMs,
+          });
+
+          if (status === 401 || status === 403) {
+            currentKeyAuthFailed = true;
+            break;
+          }
+
+          allKeysAuthFailed = false;
+
+          if (status === 404) {
+            unavailableModels.add(currentModel);
+            break;
+          }
+
+          if (status === 429) {
+            sawRateLimit = true;
+          }
+
+          if (status === 429 || status === 503) {
+            if (modelAttempt < safeMaxPerModel) {
+              const backoffMs = calculateBackoffWithJitter(
+                modelAttempt,
+                retryDelayMs,
+                maxJitterMs
+              );
+              if (backoffMs > 0) {
+                await delay(backoffMs);
+              }
+              continue;
+            }
+            break;
+          }
+
+          break;
+        }
+
+        allKeysAuthFailed = false;
+        const parsedReceipt = parseReceiptResponse(responseText);
+        logger.info("ReceiptScannerService", "Receipt scanned successfully", {
+          requestId,
+          layer: "service",
+          keyIndex: keyIndex + 1,
+          model: currentModel,
+          modelAttempt,
+          itemsCount: parsedReceipt.items.length,
+          durationMs: Date.now() - startedAt,
+        });
+        return parsedReceipt;
+      }
+
+      if (currentKeyAuthFailed) {
+        break;
+      }
+    }
   }
 
   if (groqApiKey) {
@@ -233,20 +326,28 @@ export async function processReceiptImage(
       if (fallbackError instanceof ReceiptScanError) {
         throw fallbackError;
       }
+      const fallbackStatus = extractErrorStatus(fallbackError);
+      if (fallbackStatus === 429) {
+        sawRateLimit = true;
+      }
       logger.warn("ReceiptScannerService", "Groq fallback failed", {
         requestId,
         layer: "service",
-        status: extractErrorStatus(fallbackError) ?? "FALLBACK_ERROR",
+        status: fallbackStatus ?? "FALLBACK_ERROR",
       });
     }
   }
 
-  if (authFailed) {
+  if (allKeysAuthFailed) {
     throw new ReceiptScanError(
       "GEMINI_API_KEY tidak valid atau akses ditolak oleh provider AI.",
       "AI_AUTH_ERROR",
       502
     );
+  }
+
+  if (sawRateLimit) {
+    throw new ReceiptRateLimitError();
   }
 
   throw new ReceiptScanError(

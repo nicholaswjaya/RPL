@@ -3,17 +3,31 @@ import { ReceiptScanError } from "../models/receipt.model";
 import { validateReceiptUpload } from "../models/upload.model";
 import { resolveAiProviderConfig } from "../services/env.service";
 import { createRequestId, logger } from "../services/logger.service";
-import { processReceiptImage } from "../services/receiptScanner.service";
+import {
+  DEFAULT_RATE_LIMIT_MESSAGE,
+  processReceiptImage,
+  ReceiptRateLimitError,
+} from "../services/receiptScanner.service";
+
+function isRateLimitFailure(error: unknown): boolean {
+  if (error instanceof ReceiptRateLimitError) return true;
+  if (error instanceof ReceiptScanError && error.httpStatus === 429) return true;
+  if (typeof error === "object" && error !== null) {
+    const record = error as Record<string, unknown>;
+    if (record.status === 429 || record.code === 429) return true;
+  }
+  return false;
+}
 
 export class ScanController {
   public static async handlePost(req: Request): Promise<NextResponse> {
     const requestId = createRequestId();
 
     try {
-      const { geminiApiKey, groqApiKey, preferredGeminiModel } =
+      const { geminiApiKeys, groqApiKey, preferredGeminiModel } =
         resolveAiProviderConfig();
 
-      if (!geminiApiKey) {
+      if (geminiApiKeys.length === 0) {
         logger.warn("ScanController", "Missing GEMINI_API_KEY configuration", {
           requestId,
           layer: "controller",
@@ -50,7 +64,7 @@ export class ScanController {
         );
       }
 
-      const scannedReceipt = await processReceiptImage(file, geminiApiKey, {
+      const scannedReceipt = await processReceiptImage(file, geminiApiKeys, {
         groqApiKey,
         preferredModel: preferredGeminiModel,
         requestId,
@@ -58,6 +72,31 @@ export class ScanController {
 
       return NextResponse.json(scannedReceipt, { status: 200 });
     } catch (error: unknown) {
+      if (isRateLimitFailure(error)) {
+        const message =
+          error instanceof ReceiptRateLimitError && error.message
+            ? error.message
+            : DEFAULT_RATE_LIMIT_MESSAGE;
+
+        logger.warn("ScanController", "POST /api/scan hit AI rate limit", {
+          requestId,
+          layer: "controller",
+          status: 429,
+          code: "RATE_LIMIT_EXCEEDED",
+        });
+
+        return NextResponse.json(
+          {
+            error: message,
+            code: "RATE_LIMIT_EXCEEDED",
+          },
+          {
+            status: 429,
+            headers: { "Retry-After": "15" },
+          }
+        );
+      }
+
       const isScanError = error instanceof ReceiptScanError;
       const status = isScanError ? error.httpStatus : 500;
       const code = isScanError ? error.code : "INTERNAL_ERROR";

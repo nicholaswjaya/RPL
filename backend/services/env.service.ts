@@ -3,8 +3,34 @@ import path from "node:path";
 
 export interface AiProviderConfig {
   geminiApiKey: string;
+  geminiApiKeys: string[];
   groqApiKey: string;
   preferredGeminiModel: string;
+}
+
+export function parseGeminiApiKeys(
+  multiKeysRaw?: string,
+  singleKeyRaw?: string
+): string[] {
+  const keys: string[] = [];
+
+  if (multiKeysRaw) {
+    for (const part of multiKeysRaw.split(",")) {
+      const cleaned = part.trim().replace(/^['"]|['"]$/g, "").trim();
+      if (cleaned && !keys.includes(cleaned)) {
+        keys.push(cleaned);
+      }
+    }
+  }
+
+  if (keys.length === 0 && singleKeyRaw) {
+    const cleanedSingle = singleKeyRaw.trim().replace(/^['"]|['"]$/g, "").trim();
+    if (cleanedSingle) {
+      keys.push(cleanedSingle);
+    }
+  }
+
+  return keys;
 }
 
 function readEnvLocalFallback(): Record<string, string> {
@@ -47,22 +73,30 @@ function readEnvLocalFallback(): Record<string, string> {
 }
 
 export function resolveAiProviderConfig(): AiProviderConfig {
-  const envGemKey = process.env.GEMINI_API_KEY?.trim();
+  const envMultiKeys = process.env.GEMINI_API_KEYS;
+  const envSingleKey = process.env.GEMINI_API_KEY;
   const envGroqKey = process.env.GROQ_API_KEY?.trim();
   const envModel = process.env.GEMINI_MODEL?.trim();
 
-  if (envGemKey) {
+  const resolvedEnvKeys = parseGeminiApiKeys(envMultiKeys, envSingleKey);
+  if (resolvedEnvKeys.length > 0) {
     return {
-      geminiApiKey: envGemKey,
+      geminiApiKey: resolvedEnvKeys[0],
+      geminiApiKeys: resolvedEnvKeys,
       groqApiKey: envGroqKey ?? "",
       preferredGeminiModel: envModel ?? "",
     };
   }
 
   const fileFallback = readEnvLocalFallback();
+  const fallbackKeys = parseGeminiApiKeys(
+    fileFallback.GEMINI_API_KEYS,
+    fileFallback.GEMINI_API_KEY
+  );
 
   return {
-    geminiApiKey: (envGemKey || fileFallback.GEMINI_API_KEY || "").trim(),
+    geminiApiKey: fallbackKeys[0] ?? "",
+    geminiApiKeys: fallbackKeys,
     groqApiKey: (envGroqKey || fileFallback.GROQ_API_KEY || "").trim(),
     preferredGeminiModel: (envModel || fileFallback.GEMINI_MODEL || "").trim(),
   };
